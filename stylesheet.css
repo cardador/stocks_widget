@@ -1,0 +1,70 @@
+/* Stocks Widget — panel and menu styling.
+ *
+ * Only properties supported by St's CSS parser are used here (see the shell
+ * theme's gnome-shell-light.css for the authoritative list). Unsupported
+ * properties are ignored with a warning in the journal.
+ */
+
+.stocks-widget-panel {
+    spacing: 6px;
+}
+
+.stocks-widget-symbol {
+    font-weight: bold;
+    opacity: 0.85;
+}
+
+.stocks-widget-price {
+    font-weight: bold;
+}
+
+.stocks-widget-change {
+    font-size: 0.9em;
+    opacity: 0.9;
+}
+
+/* Change direction colours. Chosen to stay legible on the dark panel as well
+ * as in the light theme's popup menu. */
+.stocks-widget-up {
+    color: #33d17a;
+}
+
+.stocks-widget-down {
+    color: #f66151;
+}
+
+.stocks-widget-flat {
+    opacity: 0.75;
+}
+
+.stocks-widget-error {
+    opacity: 0.6;
+}
+
+/* Popup menu rows */
+.stocks-widget-menu-row {
+    spacing: 12px;
+    min-width: 20em;
+}
+
+.stocks-widget-menu-symbol {
+    font-weight: bold;
+}
+
+.stocks-widget-menu-name {
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+.stocks-widget-menu-price {
+    font-weight: bold;
+}
+
+.stocks-widget-menu-change {
+    font-size: 0.85em;
+}
+
+.stocks-widget-status {
+    font-size: 0.85em;
+    opacity: 0.7;
+}

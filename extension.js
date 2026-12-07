@@ -1,0 +1,778 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Clutter from 'gi://Clutter';
+import GObject from 'gi://GObject';
+import Soup from 'gi://Soup?version=3.0';
+import St from 'gi://St';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+Gio._promisify(Soup.Session.prototype, 'send_and_read_async', 'send_and_read_finish');
+
+const HOSTS = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+const FINNHUB_HOST = 'finnhub.io';
+const ALPHA_VANTAGE_HOST = 'www.alphavantage.co';
+const YAHOO_RATE_LIMIT_BACKOFF_SECONDS = 300;
+const ALPHA_VANTAGE_FAILURE_BACKOFF_SECONDS = 21_600;
+const ALPHA_VANTAGE_RATE_LIMIT_BACKOFF_SECONDS = 86_400;
+const USER_AGENT =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/120.0.0.0 Safari/537.36';
+const ROLE = 'stocks-widget';
+
+/** Error carrying the HTTP status so callers can tell rate-limits from bad symbols. */
+class HttpError extends Error {
+    constructor(status) {
+        super(`HTTP ${status}`);
+        this.name = 'HttpError';
+        this.status = status;
+    }
+}
+
+const EXCHANGE_SUFFIXES = {
+    AMS: '.AS',
+    BIT: '.MI',
+    ETR: '.DE',
+    LON: '.L',
+    NASDAQ: '',
+    NYSE: '',
+    NYSEARCA: '',
+};
+
+const ALPHA_VANTAGE_EXCHANGE_SUFFIXES = {
+    AMS: '.AMS',
+    BIT: '.MIL',
+    ETR: '.DEX',
+    LON: '.LON',
+    NASDAQ: '',
+    NYSE: '',
+    NYSEARCA: '',
+};
+
+/** Convert an exchange-prefixed symbol to the Yahoo/Finnhub ticker form. */
+function normalizeSymbol(input) {
+    const value = input.trim().toUpperCase();
+    const separator = value.indexOf(':');
+    if (separator < 0)
+        return value;
+
+    const exchange = value.slice(0, separator);
+    const ticker = value.slice(separator + 1);
+    if (!exchange || !ticker)
+        throw new Error(`Invalid symbol: ${input}`);
+
+    const suffix = EXCHANGE_SUFFIXES[exchange];
+    return suffix === undefined || ticker.endsWith(suffix)
+        ? ticker
+        : `${ticker}${suffix}`;
+}
+
+/** Convert an exchange-prefixed symbol to Alpha Vantage's documented suffixes. */
+function normalizeAlphaVantageSymbol(input) {
+    const value = input.trim().toUpperCase();
+    const separator = value.indexOf(':');
+    if (separator < 0)
+        return value;
+
+    const exchange = value.slice(0, separator);
+    const ticker = value.slice(separator + 1);
+    if (!exchange || !ticker)
+        throw new Error(`Invalid symbol: ${input}`);
+
+    const suffix = ALPHA_VANTAGE_EXCHANGE_SUFFIXES[exchange];
+    if (suffix === undefined)
+        throw new Error(`Unsupported Alpha Vantage exchange: ${exchange}`);
+
+    return suffix && !ticker.endsWith(suffix) ? `${ticker}${suffix}` : ticker;
+}
+
+/**
+ * Fetches quotes from configured sources and returns the first successful result.
+ */
+class QuoteService {
+    constructor() {
+        this._session = new Soup.Session();
+        this._session.set_user_agent(USER_AGENT);
+        this._session.timeout = 15;
+        this._yahooBlockedUntil = 0;
+        this._alphaVantageKey = '';
+        this._alphaVantageCache = new Map();
+        this._alphaVantageFailures = new Map();
+        this._alphaVantageBlockedUntil = 0;
+    }
+
+    /**
+     * @param {string} symbol - ticker, optionally prefixed with an exchange (e.g. AMS:ASML)
+     * @param {string} apiKey - optional Finnhub API key
+     * @param {string} alphaVantageKey - optional Alpha Vantage API key
+     * @returns {Promise<object>} parsed quote metadata
+     */
+    async fetch(symbol, apiKey = '', alphaVantageKey = '') {
+        const ticker = normalizeSymbol(symbol);
+        if (!ticker)
+            throw new Error('Invalid symbol format');
+
+        const providerErrors = [];
+
+        if (apiKey.trim()) {
+            try {
+                return await this._fetchFinnhub(ticker, apiKey.trim());
+            } catch (e) {
+                if (e instanceof GLib.Error &&
+                    e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    throw e;
+                providerErrors.push(`Finnhub: ${e.message}`);
+            }
+        }
+
+        if (alphaVantageKey.trim()) {
+            try {
+                return await this._fetchAlphaVantage(symbol, alphaVantageKey.trim());
+            } catch (e) {
+                if (e instanceof GLib.Error &&
+                    e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    throw e;
+                providerErrors.push(`Alpha Vantage: ${e.message}`);
+            }
+        }
+
+        const now = GLib.get_monotonic_time();
+        if (now < this._yahooBlockedUntil) {
+            const remainingSeconds = Math.ceil((this._yahooBlockedUntil - now) / 1_000_000);
+            providerErrors.push(`Yahoo: rate-limited; retry in ${remainingSeconds}s`);
+            throw new Error(providerErrors.join('; '));
+        }
+
+        for (const host of HOSTS) {
+            try {
+                return await this._fetchFrom(ticker, host);
+            } catch (e) {
+                if (e instanceof GLib.Error &&
+                    e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    throw e;
+
+                if (e instanceof HttpError && e.status === 429) {
+                    this._yahooBlockedUntil = GLib.get_monotonic_time() +
+                        YAHOO_RATE_LIMIT_BACKOFF_SECONDS * 1_000_000;
+                    providerErrors.push(`Yahoo: HTTP 429; paused for ` +
+                        `${YAHOO_RATE_LIMIT_BACKOFF_SECONDS}s`);
+                    break;
+                }
+
+                providerErrors.push(`Yahoo ${host}: ${e.message}`);
+            }
+        }
+
+        throw new Error(providerErrors.join('; ') || 'Request failed');
+    }
+
+    async _fetchAlphaVantage(inputSymbol, apiKey) {
+        if (apiKey !== this._alphaVantageKey) {
+            this._alphaVantageKey = apiKey;
+            this._alphaVantageCache.clear();
+            this._alphaVantageFailures.clear();
+            this._alphaVantageBlockedUntil = 0;
+        }
+
+        const symbol = normalizeAlphaVantageSymbol(inputSymbol);
+        const cacheDate = GLib.DateTime.new_now_utc().format('%Y-%m-%d');
+        const cachedQuote = this._alphaVantageCache.get(symbol);
+        if (cachedQuote?.date === cacheDate)
+            return cachedQuote.quote;
+        this._alphaVantageCache.delete(symbol);
+
+        const now = GLib.get_monotonic_time();
+        const cachedFailure = this._alphaVantageFailures.get(symbol);
+        if (cachedFailure && cachedFailure.expiresAt > now)
+            throw cachedFailure.error;
+
+        if (now < this._alphaVantageBlockedUntil)
+            throw new Error('daily API limit reached; retry after cooldown');
+
+        const url = `https://${ALPHA_VANTAGE_HOST}/query?` +
+            `function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(symbol)}` +
+            `&outputsize=compact&apikey=${encodeURIComponent(apiKey)}`;
+        const message = Soup.Message.new('GET', url);
+        const bytes = await this._session.send_and_read_async(
+            message, GLib.PRIORITY_DEFAULT, null);
+
+        if (message.status_code !== 200) {
+            const error = new HttpError(message.status_code);
+            if (message.status_code === 429) {
+                this._alphaVantageBlockedUntil = GLib.get_monotonic_time() +
+                    ALPHA_VANTAGE_RATE_LIMIT_BACKOFF_SECONDS * 1_000_000;
+            } else {
+                this._alphaVantageFailures.set(symbol, {
+                    error,
+                    expiresAt: GLib.get_monotonic_time() +
+                        ALPHA_VANTAGE_FAILURE_BACKOFF_SECONDS * 1_000_000,
+                });
+            }
+            throw error;
+        }
+
+        let payload;
+        try {
+            payload = JSON.parse(new TextDecoder().decode(bytes.get_data()));
+        } catch {
+            throw new Error('Malformed Alpha Vantage response');
+        }
+
+        const apiMessage = payload?.Note ?? payload?.Information ?? payload?.['Error Message'];
+        if (apiMessage) {
+            const error = new Error(String(apiMessage));
+            const isRateLimit = /25 requests|rate limit|call frequency/i.test(apiMessage);
+            if (isRateLimit) {
+                this._alphaVantageBlockedUntil = GLib.get_monotonic_time() +
+                    ALPHA_VANTAGE_RATE_LIMIT_BACKOFF_SECONDS * 1_000_000;
+            } else {
+                this._alphaVantageFailures.set(symbol, {
+                    error,
+                    expiresAt: GLib.get_monotonic_time() +
+                        ALPHA_VANTAGE_FAILURE_BACKOFF_SECONDS * 1_000_000,
+                });
+            }
+            throw error;
+        }
+
+        const series = payload?.['Time Series (Daily)'];
+        const dates = series ? Object.keys(series).sort().reverse() : [];
+        if (dates.length === 0) {
+            const error = new Error('No daily data for symbol');
+            this._alphaVantageFailures.set(symbol, {
+                error,
+                expiresAt: GLib.get_monotonic_time() +
+                    ALPHA_VANTAGE_FAILURE_BACKOFF_SECONDS * 1_000_000,
+            });
+            throw error;
+        }
+
+        const latestClose = Number(series[dates[0]]?.['4. close']);
+        const previousClose = dates.length > 1
+            ? Number(series[dates[1]]?.['4. close']) : NaN;
+        if (!Number.isFinite(latestClose) || latestClose <= 0)
+            throw new Error('Invalid daily close in Alpha Vantage response');
+
+        const change = Number.isFinite(previousClose)
+            ? latestClose - previousClose : null;
+        const quote = {
+            symbol: inputSymbol,
+            name: payload?.['Meta Data']?.['2. Symbol'] ?? symbol,
+            price: latestClose,
+            change,
+            changePercent: Number.isFinite(change) && previousClose !== 0
+                ? (change / previousClose) * 100 : null,
+            currency: '',
+        };
+        this._alphaVantageCache.set(symbol, {date: cacheDate, quote});
+        this._alphaVantageFailures.delete(symbol);
+        return quote;
+    }
+
+    async _fetchFrom(symbol, host) {
+        const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}` +
+            '?interval=1d&range=1d';
+        const message = Soup.Message.new('GET', url);
+
+        // send_and_read_async throws Gio.IOErrorEnum.CANCELLED when the session is aborted.
+        const bytes = await this._session.send_and_read_async(
+            message, GLib.PRIORITY_DEFAULT, null);
+
+        // NB: message.get_status() throws for statuses missing from the Soup.Status
+        // enum (e.g. 429). status_code is a plain integer and always safe.
+        const status = message.status_code;
+        if (status !== 200)
+            throw new HttpError(status);
+
+        let payload;
+        try {
+            payload = JSON.parse(new TextDecoder().decode(bytes.get_data()));
+        } catch {
+            throw new Error('Malformed response');
+        }
+
+        const chart = payload?.chart;
+        if (chart?.result === null || chart?.result === undefined) {
+            throw new Error(chart?.error?.description ?? 'No data for symbol');
+        }
+
+        return QuoteService._parseMeta(chart.result[0]?.meta, symbol);
+    }
+
+    async _fetchFinnhub(symbol, apiKey) {
+        const url = `https://${FINNHUB_HOST}/api/v1/quote` +
+            `?symbol=${encodeURIComponent(symbol)}&token=${encodeURIComponent(apiKey)}`;
+        const message = Soup.Message.new('GET', url);
+        const bytes = await this._session.send_and_read_async(
+            message, GLib.PRIORITY_DEFAULT, null);
+
+        if (message.status_code !== 200)
+            throw new HttpError(message.status_code);
+
+        let payload;
+        try {
+            payload = JSON.parse(new TextDecoder().decode(bytes.get_data()));
+        } catch {
+            throw new Error('Malformed Finnhub response');
+        }
+
+        const price = Number(payload?.c);
+        if (!Number.isFinite(price) || price <= 0)
+            throw new Error('Finnhub returned no current price');
+
+        const change = payload.d === null || payload.d === undefined
+            ? null : Number(payload.d);
+        const percent = payload.dp === null || payload.dp === undefined
+            ? null : Number(payload.dp);
+
+        return {
+            symbol,
+            name: '',
+            price,
+            change: Number.isFinite(change) ? change : null,
+            changePercent: Number.isFinite(percent) ? percent : null,
+            currency: '',
+        };
+    }
+
+    static _parseMeta(meta, fallbackSymbol) {
+        if (!meta)
+            throw new Error('No data for symbol');
+
+        const price = Number(meta.regularMarketPrice);
+        if (!Number.isFinite(price))
+            throw new Error('No price available');
+
+        const previousClose = Number(meta.chartPreviousClose);
+        const percent = Number(meta.regularMarketChangePercent);
+
+        let change = null;
+        if (Number.isFinite(previousClose))
+            change = price - previousClose;
+        else if (Number.isFinite(percent))
+            change = price - price / (1 + percent / 100);
+
+        return {
+            symbol: meta.symbol ?? fallbackSymbol,
+            name: meta.shortName ?? meta.longName ?? '',
+            price,
+            change,
+            changePercent: Number.isFinite(percent) ? percent : null,
+            currency: meta.currency ?? '',
+        };
+    }
+
+    /** Cancel every in-flight request; pending promises reject with CANCELLED. */
+    destroy() {
+        this._session.abort();
+        this._session = null;
+    }
+}
+
+/** Split user input into an ordered, de-duplicated list of ticker symbols. */
+function parseSymbols(text) {
+    const seen = new Set();
+    const symbols = [];
+
+    for (const raw of text.split(/[\s,;]+/)) {
+        const symbol = raw.trim().toUpperCase();
+        if (!symbol || seen.has(symbol))
+            continue;
+        seen.add(symbol);
+        symbols.push(symbol);
+    }
+
+    return symbols;
+}
+
+const StocksIndicator = GObject.registerClass(
+class StocksIndicator extends PanelMenu.Button {
+    /**
+     * @param {Extension} extension - owning extension, used for settings and logging
+     */
+    _init(extension) {
+        super._init(0.0, 'Stocks Widget');
+
+        this._extension = extension;
+        this._settings = extension.getSettings();
+        this._logger = extension.getLogger();
+        this._service = new QuoteService();
+
+        this._quotes = new Map();
+        this._rows = new Map();
+        this._timeoutId = 0;
+        this._settingsIds = [];
+        this._destroyed = false;
+        this._fetching = false;
+        this._generation = 0;
+
+        this._buildPanel();
+        this._buildMenu();
+        this._connectSettings();
+        this._scheduleRefresh(0);
+    }
+
+    _buildPanel() {
+        this._panelBox = new St.BoxLayout({
+            style_class: 'stocks-widget-panel',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this._panelBox);
+
+        this._symbolLabel = new St.Label({
+            style_class: 'stocks-widget-symbol',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._priceLabel = new St.Label({
+            style_class: 'stocks-widget-price',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._changeLabel = new St.Label({
+            style_class: 'stocks-widget-change',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this._panelBox.add_child(this._symbolLabel);
+        this._panelBox.add_child(this._priceLabel);
+        this._panelBox.add_child(this._changeLabel);
+    }
+
+    _buildMenu() {
+        this.menu.removeAll();
+        this._rows.clear();
+
+        this._statusItem = new PopupMenu.PopupMenuItem('Loading quotes…', {
+            reactive: false,
+        });
+        this._statusItem.label.add_style_class_name('stocks-widget-status');
+        this.menu.addMenuItem(this._statusItem);
+
+        for (const symbol of this._settings.get_strv('symbols')) {
+            const row = new PopupMenu.PopupBaseMenuItem({
+                reactive: false,
+                can_focus: false,
+            });
+            // Info rows are not activatable, but should not look disabled.
+            row.remove_style_class_name('popup-inactive-menu-item');
+
+            const box = new St.BoxLayout({
+                style_class: 'stocks-widget-menu-row',
+                x_expand: true,
+            });
+            const left = new St.BoxLayout({
+                orientation: Clutter.Orientation.VERTICAL,
+                x_expand: true,
+            });
+            const symbolLabel = new St.Label({
+                style_class: 'stocks-widget-menu-symbol',
+                x_align: Clutter.ActorAlign.START,
+            });
+            const nameLabel = new St.Label({
+                style_class: 'stocks-widget-menu-name',
+                x_align: Clutter.ActorAlign.START,
+            });
+            left.add_child(symbolLabel);
+            left.add_child(nameLabel);
+
+            const right = new St.BoxLayout({
+                orientation: Clutter.Orientation.VERTICAL,
+            });
+            const priceLabel = new St.Label({
+                style_class: 'stocks-widget-menu-price',
+                x_align: Clutter.ActorAlign.END,
+            });
+            const changeLabel = new St.Label({
+                style_class: 'stocks-widget-menu-change',
+                x_align: Clutter.ActorAlign.END,
+            });
+            right.add_child(priceLabel);
+            right.add_child(changeLabel);
+
+            box.add_child(left);
+            box.add_child(right);
+            row.add_child(box);
+            this.menu.addMenuItem(row);
+
+            this._rows.set(symbol, {symbolLabel, nameLabel, priceLabel, changeLabel});
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const refreshItem = new PopupMenu.PopupMenuItem('Refresh Now');
+        refreshItem.connect('activate', () => this._scheduleRefresh(0));
+        this.menu.addMenuItem(refreshItem);
+
+        const prefsItem = new PopupMenu.PopupMenuItem('Preferences');
+        prefsItem.connect('activate', () => this._extension.openPreferences());
+        this.menu.addMenuItem(prefsItem);
+
+        this._render();
+    }
+
+    _connectSettings() {
+        const watch = (key, handler) => {
+            this._settingsIds.push(this._settings.connect(`changed::${key}`, handler));
+        };
+
+        watch('symbols', () => {
+            this._quotes.clear();
+            this._buildMenu();
+            this._scheduleRefresh(0);
+        });
+        watch('refresh-interval', () => this._scheduleRefresh());
+        watch('finnhub-api-key', () => this._scheduleRefresh(0));
+        watch('alpha-vantage-api-key', () => this._scheduleRefresh(0));
+        for (const key of ['show-symbol', 'show-change', 'show-percentage', 'decimal-places'])
+            watch(key, () => this._render());
+    }
+
+    _scheduleRefresh(delay = null) {
+        if (this._destroyed)
+            return;
+
+        if (this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
+
+        const interval = this._settings.get_int('refresh-interval');
+        const seconds = delay ?? interval;
+
+        if (seconds <= 0) {
+            this._refresh();
+            return;
+        }
+
+        this._timeoutId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT, seconds, () => {
+                this._timeoutId = 0;
+                this._refresh();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    async _refresh() {
+        if (this._destroyed || this._fetching)
+            return;
+
+        const symbols = this._settings.get_strv('symbols');
+        if (symbols.length === 0) {
+            this._render();
+            this._scheduleRefresh();
+            return;
+        }
+
+        this._fetching = true;
+        const generation = ++this._generation;
+
+        try {
+            const results = await Promise.all(symbols.map(async symbol => {
+                try {
+                    const quote = await this._service.fetch(
+                        symbol,
+                        this._settings.get_string('finnhub-api-key'),
+                        this._settings.get_string('alpha-vantage-api-key'));
+                    if (!this._destroyed && generation === this._generation) {
+                        this._quotes.set(symbol, quote);
+                        this._render();
+                    }
+                    return {symbol, quote};
+                } catch (e) {
+                    if (!this._destroyed && generation === this._generation) {
+                        this._quotes.delete(symbol);
+                        this._render();
+                    }
+                    return {symbol, error: e};
+                }
+            }));
+
+            if (this._destroyed || generation !== this._generation)
+                return;
+
+            const failed = [];
+            for (const {symbol, quote, error} of results) {
+                if (quote) {
+                    this._quotes.set(symbol, quote);
+                } else {
+                    this._quotes.delete(symbol);
+                    // A cancelled request just means the extension is going away.
+                    if (!(error instanceof GLib.Error) ||
+                        !error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        failed.push(symbol);
+                    this._logger.debug(`Failed to fetch ${symbol}: ${error.message}`);
+                }
+            }
+
+            if (failed.length > 0)
+                this._logger.warn(`Could not update: ${results
+                    .filter(result => !result.quote)
+                    .map(({symbol, error}) => `${symbol} (${error?.message ?? 'unknown error'})`)
+                    .join(', ')}`);
+        } catch (e) {
+            // Never let a network failure escape into the shell's main loop.
+            this._logger.error(`Unexpected refresh error: ${e.message}`);
+        } finally {
+            if (!this._destroyed) {
+                this._fetching = false;
+                this._lastUpdate = GLib.DateTime.new_now_local();
+                this._render();
+                this._scheduleRefresh();
+            }
+        }
+    }
+
+    _decimals() {
+        return this._settings.get_int('decimal-places');
+    }
+
+    _formatNumber(value) {
+        const decimals = this._decimals();
+        try {
+            return value.toLocaleString(undefined, {
+                minimumFractionDigits: decimals,
+                maximumFractionDigits: decimals,
+            });
+        } catch {
+            return value.toFixed(decimals);
+        }
+    }
+
+    _formatChange(quote) {
+        const parts = [];
+
+        if (this._settings.get_boolean('show-change') && quote.change !== null) {
+            const sign = quote.change > 0 ? '+' : '';
+            parts.push(`${sign}${this._formatNumber(quote.change)}`);
+        }
+
+        if (this._settings.get_boolean('show-percentage') && quote.changePercent !== null) {
+            const sign = quote.changePercent > 0 ? '+' : '';
+            parts.push(`(${sign}${this._formatNumber(quote.changePercent)}%)`);
+        }
+
+        return parts.join(' ');
+    }
+
+    _changeClass(quote) {
+        const basis = quote.changePercent ?? quote.change ?? 0;
+        if (basis > 0)
+            return 'stocks-widget-up';
+        if (basis < 0)
+            return 'stocks-widget-down';
+        return 'stocks-widget-flat';
+    }
+
+    _setChangeStyle(label, quote) {
+        label.remove_style_class_name('stocks-widget-up');
+        label.remove_style_class_name('stocks-widget-down');
+        label.remove_style_class_name('stocks-widget-flat');
+        label.remove_style_class_name('stocks-widget-error');
+        label.add_style_class_name(quote ? this._changeClass(quote) : 'stocks-widget-error');
+    }
+
+    _render() {
+        if (this._destroyed)
+            return;
+
+        const symbols = this._settings.get_strv('symbols');
+        const primary = symbols.length > 0 ? this._quotes.get(symbols[0]) : null;
+
+        this._renderPanel(symbols, primary);
+        this._renderMenu(symbols);
+    }
+
+    _renderPanel(symbols, primary) {
+        const showSymbol = this._settings.get_boolean('show-symbol');
+
+        this._symbolLabel.visible = showSymbol;
+        this._symbolLabel.text = primary ? primary.symbol : (symbols[0] ?? '');
+
+        if (symbols.length === 0) {
+            this._symbolLabel.visible = true;
+            this._symbolLabel.text = 'Stocks';
+            this._priceLabel.text = 'No symbols';
+            this._changeLabel.text = '';
+            this._setChangeStyle(this._changeLabel, null);
+            return;
+        }
+
+        if (!primary) {
+            this._priceLabel.text = '-';
+            this._changeLabel.text = '';
+            this._setChangeStyle(this._changeLabel, null);
+            return;
+        }
+
+        this._priceLabel.text = this._formatNumber(primary.price);
+        this._changeLabel.text = this._formatChange(primary);
+        this._setChangeStyle(this._changeLabel, primary);
+    }
+
+    _renderMenu(symbols) {
+        for (const symbol of symbols) {
+            const row = this._rows.get(symbol);
+            if (!row)
+                continue;
+
+            const quote = this._quotes.get(symbol);
+            row.symbolLabel.text = symbol;
+
+            if (quote) {
+                row.nameLabel.text = quote.name || quote.currency || '';
+                row.priceLabel.text = this._formatNumber(quote.price);
+                row.changeLabel.text = this._formatChange(quote);
+            } else {
+                row.nameLabel.text = 'Unavailable';
+                row.priceLabel.text = '-';
+                row.changeLabel.text = '';
+            }
+
+            this._setChangeStyle(row.changeLabel, quote);
+        }
+
+        const updated = this._lastUpdate
+            ? `Updated ${this._lastUpdate.format('%H:%M:%S')}`
+            : 'Loading quotes…';
+        this._statusItem.label.text = symbols.length === 0
+            ? 'No symbols configured - open Preferences'
+            : updated;
+    }
+
+    destroy() {
+        this._destroyed = true;
+
+        if (this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
+
+        for (const id of this._settingsIds)
+            this._settings.disconnect(id);
+        this._settingsIds = [];
+
+        if (this._service) {
+            this._service.destroy();
+            this._service = null;
+        }
+
+        this._quotes.clear();
+        this._rows.clear();
+
+        super.destroy();
+    }
+});
+
+export default class StocksWidgetExtension extends Extension {
+    enable() {
+        this._indicator = new StocksIndicator(this);
+        Main.panel.addToStatusArea(ROLE, this._indicator);
+    }
+
+    disable() {
+        this._indicator?.destroy();
+        this._indicator = null;
+    }
+}

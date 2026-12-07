@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="stocks-widget">
+  <schema id="org.gnome.shell.extensions.stocks-widget"
+          path="/org/gnome/shell/extensions/stocks-widget/">
+
+    <key name="symbols" type="as">
+      <default>['AAPL', 'MSFT', 'GOOGL']</default>
+      <summary>Stock symbols</summary>
+      <description>
+        List of stock ticker symbols to display, in order. The first symbol is the
+        one shown in the top panel; all symbols are listed in the popup menu.
+      </description>
+    </key>
+
+    <key name="refresh-interval" type="i">
+      <default>300</default>
+      <range min="30" max="86400"/>
+      <summary>Refresh interval</summary>
+      <description>
+        Number of seconds between automatic quote refreshes.
+      </description>
+    </key>
+
+    <key name="show-symbol" type="b">
+      <default>true</default>
+      <summary>Show ticker symbol</summary>
+      <description>
+        Whether to show the ticker symbol next to the price in the top panel.
+      </description>
+    </key>
+
+    <key name="show-change" type="b">
+      <default>true</default>
+      <summary>Show absolute change</summary>
+      <description>
+        Whether to show the absolute price change in the top panel.
+      </description>
+    </key>
+
+    <key name="show-percentage" type="b">
+      <default>true</default>
+      <summary>Show percentage change</summary>
+      <description>
+        Whether to show the percentage change in the top panel.
+      </description>
+    </key>
+
+    <key name="decimal-places" type="i">
+      <default>2</default>
+      <range min="0" max="4"/>
+      <summary>Decimal places</summary>
+      <description>
+        Number of decimal places used when formatting prices and changes.
+      </description>
+    </key>
+
+    <key name="finnhub-api-key" type="s">
+      <default>''</default>
+      <summary>Finnhub API Key</summary>
+      <description>
+        Optional Finnhub API key for fetching quotes.
+      </description>
+    </key>
+
+    <key name="alpha-vantage-api-key" type="s">
+      <default>''</default>
+      <summary>Alpha Vantage API Key</summary>
+      <description>
+        Optional Alpha Vantage API key for global daily stock quotes.
+      </description>
+    </key>
+
+  </schema>
+</schemalist>

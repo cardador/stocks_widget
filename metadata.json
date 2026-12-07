@@ -1,0 +1,10 @@
+{
+    "uuid": "stocks-widget@marvin",
+    "name": "Stocks Widget",
+    "description": "Display live stock quotes in the top panel. Configure symbols, refresh interval, and display options from Preferences.",
+    "shell-version": ["50"],
+    "settings-schema": "org.gnome.shell.extensions.stocks-widget",
+    "gettext-domain": "stocks-widget",
+    "version": 1,
+    "url": "https://github.com/marvin/stocks_widget"
+}
