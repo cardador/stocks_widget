@@ -23,6 +23,15 @@ const USER_AGENT =
     '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const ROLE = 'stocks-widget';
 
+const SORT_MODES = [
+    {id: 'configured', label: 'Configured Order'},
+    {id: 'price-desc', label: 'Price: High to Low'},
+    {id: 'price-asc', label: 'Price: Low to High'},
+    {id: 'change-desc', label: 'Change %: High to Low'},
+    {id: 'change-asc', label: 'Change %: Low to High'},
+    {id: 'symbol-asc', label: 'Name / Ticker: A–Z'},
+];
+
 /** Error carrying the HTTP status so callers can tell rate-limits from bad symbols. */
 class HttpError extends Error {
     constructor(status) {
@@ -51,6 +60,13 @@ const ALPHA_VANTAGE_EXCHANGE_SUFFIXES = {
     NYSE: '',
     NYSEARCA: '',
 };
+
+/** Extract bare ticker from an optional EXCHANGE:TICKER string (e.g. "AMS:ASML" -> "ASML"). */
+function shortSymbolName(input) {
+    const value = String(input ?? '').trim().toUpperCase();
+    const sep = value.indexOf(':');
+    return sep >= 0 ? value.slice(sep + 1) : value;
+}
 
 /** Convert an exchange-prefixed symbol to the Yahoo/Finnhub ticker form. */
 function normalizeSymbol(input) {
@@ -408,6 +424,7 @@ class StocksIndicator extends PanelMenu.Button {
 
         this._quotes = new Map();
         this._rows = new Map();
+        this._sortItems = new Map();
         this._timeoutId = 0;
         this._settingsIds = [];
         this._destroyed = false;
@@ -415,11 +432,107 @@ class StocksIndicator extends PanelMenu.Button {
         this._pendingRefresh = false;
         this._generation = 0;
         this._lastUpdate = null;
+        this._sortOrder = this._readSortOrder();
 
         this._buildPanel();
         this._buildMenu();
         this._connectSettings();
         this._scheduleRefresh(0);
+    }
+
+    _readSortOrder() {
+        try {
+            const val = this._settings.get_string('sort-order');
+            if (SORT_MODES.some(m => m.id === val))
+                return val;
+        } catch {
+            // Optional GSettings key if schema hasn't been rebuilt yet
+        }
+        return 'configured';
+    }
+
+    _writeSortOrder(mode) {
+        this._sortOrder = mode;
+        try {
+            if (this._settings.get_string('sort-order') !== mode)
+                this._settings.set_string('sort-order', mode);
+        } catch {
+            // Keep in-memory sort order if schema key is absent
+        }
+        this._syncSortChecks();
+        this._render();
+    }
+
+    _syncSortChecks() {
+        for (const [id, item] of this._sortItems.entries()) {
+            item.setOrnament(id === this._sortOrder
+                ? PopupMenu.Ornament.DOT
+                : PopupMenu.Ornament.NONE);
+        }
+    }
+
+    _displayLabelForSymbol(symbol, quote) {
+        const ticker = shortSymbolName(quote?.symbol || symbol);
+        const company = (quote?.name ?? '').trim();
+        // Prefer short ticker (e.g. ASML from AMS:ASML); fall back to company name if needed
+        return ticker || company || symbol;
+    }
+
+    _sortedSymbols(symbols) {
+        const mode = this._sortOrder;
+        if (mode === 'configured')
+            return [...symbols];
+
+        const indexed = symbols.map((symbol, idx) => ({
+            symbol,
+            idx,
+            quote: this._quotes.get(symbol) ?? null,
+        }));
+
+        indexed.sort((a, b) => {
+            if (mode === 'symbol-asc') {
+                const labelA = this._displayLabelForSymbol(a.symbol, a.quote);
+                const labelB = this._displayLabelForSymbol(b.symbol, b.quote);
+                const cmp = labelA.localeCompare(labelB);
+                return cmp !== 0 ? cmp : a.idx - b.idx;
+            }
+
+            if (mode === 'price-desc' || mode === 'price-asc') {
+                const pa = Number.isFinite(a.quote?.price) ? a.quote.price : null;
+                const pb = Number.isFinite(b.quote?.price) ? b.quote.price : null;
+                if (pa === null && pb === null)
+                    return a.idx - b.idx;
+                if (pa === null)
+                    return 1;
+                if (pb === null)
+                    return -1;
+                if (pa !== pb)
+                    return mode === 'price-desc' ? pb - pa : pa - pb;
+                return a.idx - b.idx;
+            }
+
+            if (mode === 'change-desc' || mode === 'change-asc') {
+                const ca = Number.isFinite(a.quote?.changePercent)
+                    ? a.quote.changePercent
+                    : (Number.isFinite(a.quote?.change) ? a.quote.change : null);
+                const cb = Number.isFinite(b.quote?.changePercent)
+                    ? b.quote.changePercent
+                    : (Number.isFinite(b.quote?.change) ? b.quote.change : null);
+                if (ca === null && cb === null)
+                    return a.idx - b.idx;
+                if (ca === null)
+                    return 1;
+                if (cb === null)
+                    return -1;
+                if (ca !== cb)
+                    return mode === 'change-desc' ? cb - ca : ca - cb;
+                return a.idx - b.idx;
+            }
+
+            return a.idx - b.idx;
+        });
+
+        return indexed.map(entry => entry.symbol);
     }
 
     _buildPanel() {
@@ -450,6 +563,7 @@ class StocksIndicator extends PanelMenu.Button {
     _buildMenu() {
         this.menu.removeAll();
         this._rows.clear();
+        this._sortItems.clear();
 
         this._statusItem = new PopupMenu.PopupMenuItem('Loading quotes…', {
             reactive: false,
@@ -503,8 +617,20 @@ class StocksIndicator extends PanelMenu.Button {
             row.add_child(box);
             this.menu.addMenuItem(row);
 
-            this._rows.set(symbol, {symbolLabel, nameLabel, priceLabel, changeLabel});
+            this._rows.set(symbol, {row, symbolLabel, nameLabel, priceLabel, changeLabel});
         }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const sortSubmenu = new PopupMenu.PopupSubMenuMenuItem('Order By');
+        for (const mode of SORT_MODES) {
+            const item = new PopupMenu.PopupMenuItem(mode.label);
+            item.connect('activate', () => this._writeSortOrder(mode.id));
+            sortSubmenu.menu.addMenuItem(item);
+            this._sortItems.set(mode.id, item);
+        }
+        this._syncSortChecks();
+        this.menu.addMenuItem(sortSubmenu);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -543,6 +669,15 @@ class StocksIndicator extends PanelMenu.Button {
             this._render();
             this._scheduleRefresh(0);
         });
+        try {
+            watch('sort-order', () => {
+                this._sortOrder = this._readSortOrder();
+                this._syncSortChecks();
+                this._render();
+            });
+        } catch {
+            // Optional GSettings key
+        }
         for (const key of ['show-symbol', 'show-change', 'show-percentage', 'decimal-places'])
             watch(key, () => this._render());
     }
@@ -709,18 +844,22 @@ class StocksIndicator extends PanelMenu.Button {
         if (this._destroyed)
             return;
 
-        const symbols = this._settings.get_strv('symbols');
-        const primary = symbols.length > 0 ? this._quotes.get(symbols[0]) : null;
+        const configuredSymbols = this._settings.get_strv('symbols');
+        const orderedSymbols = this._sortedSymbols(configuredSymbols);
+        const primarySymbol = orderedSymbols.length > 0 ? orderedSymbols[0] : null;
+        const primary = primarySymbol ? this._quotes.get(primarySymbol) : null;
 
-        this._renderPanel(symbols, primary);
-        this._renderMenu(symbols);
+        this._renderPanel(configuredSymbols, primarySymbol, primary);
+        this._renderMenu(configuredSymbols, orderedSymbols);
     }
 
-    _renderPanel(symbols, primary) {
+    _renderPanel(symbols, primarySymbol, primary) {
         const showSymbol = this._settings.get_boolean('show-symbol');
 
         this._symbolLabel.visible = showSymbol;
-        this._symbolLabel.text = primary ? primary.symbol : (symbols[0] ?? '');
+        this._symbolLabel.text = primarySymbol
+            ? this._displayLabelForSymbol(primarySymbol, primary)
+            : '';
 
         if (symbols.length === 0) {
             this._symbolLabel.visible = true;
@@ -743,32 +882,36 @@ class StocksIndicator extends PanelMenu.Button {
         this._setChangeStyle(this._changeLabel, primary);
     }
 
-    _renderMenu(symbols) {
-        for (const symbol of symbols) {
-            const row = this._rows.get(symbol);
-            if (!row)
+    _renderMenu(configuredSymbols, orderedSymbols) {
+        // Reorder existing menu rows in place to match orderedSymbols
+        let insertIndex = 1; // right after _statusItem
+        for (const symbol of orderedSymbols) {
+            const entry = this._rows.get(symbol);
+            if (!entry)
                 continue;
 
+            this.menu.moveMenuItem(entry.row, insertIndex++);
+
             const quote = this._quotes.get(symbol);
-            row.symbolLabel.text = symbol;
+            entry.symbolLabel.text = this._displayLabelForSymbol(symbol, quote);
 
             if (quote) {
-                row.nameLabel.text = quote.name || quote.currency || '';
-                row.priceLabel.text = this._formatNumber(quote.price);
-                row.changeLabel.text = this._formatChange(quote);
+                entry.nameLabel.text = quote.name || quote.currency || '';
+                entry.priceLabel.text = this._formatNumber(quote.price);
+                entry.changeLabel.text = this._formatChange(quote);
             } else {
-                row.nameLabel.text = 'Unavailable';
-                row.priceLabel.text = '-';
-                row.changeLabel.text = '';
+                entry.nameLabel.text = 'Unavailable';
+                entry.priceLabel.text = '-';
+                entry.changeLabel.text = '';
             }
 
-            this._setChangeStyle(row.changeLabel, quote);
+            this._setChangeStyle(entry.changeLabel, quote);
         }
 
         const updated = this._lastUpdate
             ? `Updated ${this._lastUpdate.format('%H:%M:%S')}`
             : 'Loading quotes…';
-        this._statusItem.label.text = symbols.length === 0
+        this._statusItem.label.text = configuredSymbols.length === 0
             ? 'No symbols configured - open Preferences'
             : updated;
     }
@@ -792,6 +935,7 @@ class StocksIndicator extends PanelMenu.Button {
 
         this._quotes.clear();
         this._rows.clear();
+        this._sortItems.clear();
 
         super.destroy();
     }
