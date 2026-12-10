@@ -19,8 +19,8 @@ const YAHOO_RATE_LIMIT_BACKOFF_SECONDS = 300;
 const ALPHA_VANTAGE_FAILURE_BACKOFF_SECONDS = 21_600;
 const ALPHA_VANTAGE_RATE_LIMIT_BACKOFF_SECONDS = 86_400;
 const USER_AGENT =
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    'Chrome/120.0.0.0 Safari/537.36';
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const ROLE = 'stocks-widget';
 
 /** Error carrying the HTTP status so callers can tell rate-limits from bad symbols. */
@@ -276,6 +276,11 @@ class QuoteService {
         const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}` +
             '?interval=1d&range=1d';
         const message = Soup.Message.new('GET', url);
+        message.request_headers.append('User-Agent', USER_AGENT);
+        message.request_headers.append('Accept', 'application/json, text/plain, */*');
+        message.request_headers.append('Accept-Language', 'en-US,en;q=0.9');
+        message.request_headers.append('Origin', 'https://finance.yahoo.com');
+        message.request_headers.append('Referer', 'https://finance.yahoo.com/');
 
         // send_and_read_async throws Gio.IOErrorEnum.CANCELLED when the session is aborted.
         const bytes = await this._session.send_and_read_async(
@@ -407,7 +412,9 @@ class StocksIndicator extends PanelMenu.Button {
         this._settingsIds = [];
         this._destroyed = false;
         this._fetching = false;
+        this._pendingRefresh = false;
         this._generation = 0;
+        this._lastUpdate = null;
 
         this._buildPanel();
         this._buildMenu();
@@ -518,13 +525,24 @@ class StocksIndicator extends PanelMenu.Button {
         };
 
         watch('symbols', () => {
+            this._generation++;
             this._quotes.clear();
             this._buildMenu();
             this._scheduleRefresh(0);
         });
         watch('refresh-interval', () => this._scheduleRefresh());
-        watch('finnhub-api-key', () => this._scheduleRefresh(0));
-        watch('alpha-vantage-api-key', () => this._scheduleRefresh(0));
+        watch('finnhub-api-key', () => {
+            this._generation++;
+            this._quotes.clear();
+            this._render();
+            this._scheduleRefresh(0);
+        });
+        watch('alpha-vantage-api-key', () => {
+            this._generation++;
+            this._quotes.clear();
+            this._render();
+            this._scheduleRefresh(0);
+        });
         for (const key of ['show-symbol', 'show-change', 'show-percentage', 'decimal-places'])
             watch(key, () => this._render());
     }
@@ -555,8 +573,13 @@ class StocksIndicator extends PanelMenu.Button {
     }
 
     async _refresh() {
-        if (this._destroyed || this._fetching)
+        if (this._destroyed)
             return;
+
+        if (this._fetching) {
+            this._pendingRefresh = true;
+            return;
+        }
 
         const symbols = this._settings.get_strv('symbols');
         if (symbols.length === 0) {
@@ -566,7 +589,9 @@ class StocksIndicator extends PanelMenu.Button {
         }
 
         this._fetching = true;
+        this._pendingRefresh = false;
         const generation = ++this._generation;
+        let anySucceeded = false;
 
         try {
             const results = await Promise.all(symbols.map(async symbol => {
@@ -596,6 +621,7 @@ class StocksIndicator extends PanelMenu.Button {
             for (const {symbol, quote, error} of results) {
                 if (quote) {
                     this._quotes.set(symbol, quote);
+                    anySucceeded = true;
                 } else {
                     this._quotes.delete(symbol);
                     // A cancelled request just means the extension is going away.
@@ -617,9 +643,15 @@ class StocksIndicator extends PanelMenu.Button {
         } finally {
             if (!this._destroyed) {
                 this._fetching = false;
-                this._lastUpdate = GLib.DateTime.new_now_local();
+                if (anySucceeded)
+                    this._lastUpdate = GLib.DateTime.new_now_local();
                 this._render();
-                this._scheduleRefresh();
+                if (this._pendingRefresh) {
+                    this._pendingRefresh = false;
+                    this._scheduleRefresh(0);
+                } else {
+                    this._scheduleRefresh();
+                }
             }
         }
     }

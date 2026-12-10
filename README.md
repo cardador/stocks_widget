@@ -142,6 +142,19 @@ Yahoo returns HTTP 429 during bursts. The extension handles this gracefully:
 - After a Yahoo 429, Yahoo requests are paused for five minutes instead of being
   retried every refresh cycle
 
+To check Yahoo directly from a terminal (replace `MSFT` with your ticker):
+
+```bash
+curl -i --max-time 20 \
+  -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' \
+  'https://query1.finance.yahoo.com/v8/finance/chart/MSFT?interval=1d&range=1d'
+```
+
+The extension sends the same User-Agent. An `HTTP/2 200` response with JSON means
+Yahoo is reachable; `HTTP/2 429` / `Too Many Requests` means Yahoo is rate-limiting
+the request, which a browser-style User-Agent alone may not resolve. To check the
+fallback host, replace `query1.finance.yahoo.com` with `query2.finance.yahoo.com`.
+
 ### Alpha Vantage Free Tier
 
 Alpha Vantage's free key supports global daily time series, not live quotes, and
