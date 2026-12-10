@@ -1,5 +1,5 @@
 {
-    "uuid": "stocks-widget@marvin",
+    "uuid": "stocks-widget@cardador.github.io",
     "name": "Stocks Widget",
     "description": "Display live stock quotes in the top panel. Configure symbols, refresh interval, and display options from Preferences.",
     "shell-version": ["50"],
