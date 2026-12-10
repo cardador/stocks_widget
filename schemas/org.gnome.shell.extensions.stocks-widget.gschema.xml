@@ -69,6 +69,11 @@
         Optional Alpha Vantage API key for global daily stock quotes.
       </description>
     </key>
+    <key name="sort-order" type="s">
+      <default>'configured'</default>
+      <summary>Sort order for stock symbols</summary>
+      <description>How symbols are ordered in the panel and menu (configured, price-desc, price-asc, change-desc, change-asc, symbol-asc).</description>
+    </key>
 
   </schema>
 </schemalist>
