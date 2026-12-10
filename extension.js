@@ -23,6 +23,12 @@ const USER_AGENT =
     '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const ROLE = 'stocks-widget';
 
+// Continuous smooth marquee parameters (pixels per second & edge fade zone)
+const MARQUEE_PX_PER_SEC = 28.0;
+const VIEW_WINDOW_WIDTH_PX = 215;
+const MARQUEE_TICK_MS = 25;
+const EDGE_FADE_PX = 36.0;
+
 const SORT_MODES = [
     {id: 'configured', label: 'Configured Order'},
     {id: 'price-desc', label: 'Price: High to Low'},
@@ -61,11 +67,16 @@ const ALPHA_VANTAGE_EXCHANGE_SUFFIXES = {
     NYSEARCA: '',
 };
 
-/** Extract bare ticker from an optional EXCHANGE:TICKER string (e.g. "AMS:ASML" -> "ASML"). */
+/**
+ * Extract clean short ticker from an optional EXCHANGE:TICKER and strip any
+ * trailing exchange suffix after a dot (e.g. "AMS:ASML" -> "ASML", "RHM.DE" -> "RHM").
+ */
 function shortSymbolName(input) {
     const value = String(input ?? '').trim().toUpperCase();
-    const sep = value.indexOf(':');
-    return sep >= 0 ? value.slice(sep + 1) : value;
+    const colonIdx = value.indexOf(':');
+    const withoutExchange = colonIdx >= 0 ? value.slice(colonIdx + 1) : value;
+    const dotIdx = withoutExchange.indexOf('.');
+    return dotIdx >= 0 ? withoutExchange.slice(0, dotIdx) : withoutExchange;
 }
 
 /** Convert an exchange-prefixed symbol to the Yahoo/Finnhub ticker form. */
@@ -425,6 +436,10 @@ class StocksIndicator extends PanelMenu.Button {
         this._quotes = new Map();
         this._rows = new Map();
         this._sortItems = new Map();
+        this._marqueeItems = [];
+        this._marqueeScrollX = 0;
+        this._lastTickUs = 0;
+        this._marqueeTimerId = 0;
         this._timeoutId = 0;
         this._settingsIds = [];
         this._destroyed = false;
@@ -437,6 +452,7 @@ class StocksIndicator extends PanelMenu.Button {
         this._buildPanel();
         this._buildMenu();
         this._connectSettings();
+        this._startContinuousMarquee();
         this._scheduleRefresh(0);
     }
 
@@ -453,6 +469,7 @@ class StocksIndicator extends PanelMenu.Button {
 
     _writeSortOrder(mode) {
         this._sortOrder = mode;
+        this._marqueeScrollX = 0;
         try {
             if (this._settings.get_string('sort-order') !== mode)
                 this._settings.set_string('sort-order', mode);
@@ -460,6 +477,7 @@ class StocksIndicator extends PanelMenu.Button {
             // Keep in-memory sort order if schema key is absent
         }
         this._syncSortChecks();
+        this._rebuildMarqueeTrack();
         this._render();
     }
 
@@ -474,8 +492,7 @@ class StocksIndicator extends PanelMenu.Button {
     _displayLabelForSymbol(symbol, quote) {
         const ticker = shortSymbolName(quote?.symbol || symbol);
         const company = (quote?.name ?? '').trim();
-        // Prefer short ticker (e.g. ASML from AMS:ASML); fall back to company name if needed
-        return ticker || company || symbol;
+        return ticker || company || shortSymbolName(symbol);
     }
 
     _sortedSymbols(symbols) {
@@ -536,28 +553,209 @@ class StocksIndicator extends PanelMenu.Button {
     }
 
     _buildPanel() {
-        this._panelBox = new St.BoxLayout({
-            style_class: 'stocks-widget-panel',
+        // Fixed-width view window that clips items cleanly at left & right edges
+        this._viewWindow = new St.Widget({
+            layout_manager: new Clutter.FixedLayout(),
+            clip_to_allocation: true,
+            width: VIEW_WINDOW_WIDTH_PX,
+            height: 26,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this.add_child(this._panelBox);
+        this.add_child(this._viewWindow);
 
-        this._symbolLabel = new St.Label({
+        this._marqueeItems = [];
+    }
+
+    _createTickerChip(symbol) {
+        const box = new St.BoxLayout({
+            style_class: 'stocks-widget-slot',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const symbolLabel = new St.Label({
             style_class: 'stocks-widget-symbol',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this._priceLabel = new St.Label({
+        const spacerLabel = new St.Label({
+            text: ' ',
+            style_class: 'stocks-widget-spacer',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const priceLabel = new St.Label({
             style_class: 'stocks-widget-price',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this._changeLabel = new St.Label({
+        const changeLabel = new St.Label({
             style_class: 'stocks-widget-change',
             y_align: Clutter.ActorAlign.CENTER,
         });
+        const sepLabel = new St.Label({
+            text: '   •   ',
+            style_class: 'stocks-widget-separator',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
 
-        this._panelBox.add_child(this._symbolLabel);
-        this._panelBox.add_child(this._priceLabel);
-        this._panelBox.add_child(this._changeLabel);
+        box.add_child(symbolLabel);
+        box.add_child(spacerLabel);
+        box.add_child(priceLabel);
+        box.add_child(changeLabel);
+        box.add_child(sepLabel);
+
+        this._viewWindow.add_child(box);
+        return {symbol, box, symbolLabel, spacerLabel, priceLabel, changeLabel, sepLabel};
+    }
+
+    _rebuildMarqueeTrack() {
+        for (const item of this._marqueeItems)
+            item.box.destroy();
+        this._marqueeItems = [];
+
+        const configuredSymbols = this._settings.get_strv('symbols');
+        const orderedSymbols = this._sortedSymbols(configuredSymbols);
+
+        if (orderedSymbols.length === 0) {
+            const emptyChip = this._createTickerChip('');
+            emptyChip.symbolLabel.text = 'Stocks';
+            emptyChip.priceLabel.text = 'No symbols';
+            emptyChip.changeLabel.text = '';
+            emptyChip.sepLabel.visible = false;
+            this._marqueeItems.push(emptyChip);
+            this._updateMarqueeContentAndLayout();
+            return;
+        }
+
+        // Duplicate sequence twice so items wrap seamlessly around the view window
+        const loopSymbols = orderedSymbols.length > 1
+            ? [...orderedSymbols, ...orderedSymbols]
+            : [...orderedSymbols];
+
+        for (const sym of loopSymbols)
+            this._marqueeItems.push(this._createTickerChip(sym));
+
+        this._updateMarqueeContentAndLayout();
+    }
+
+    _updateMarqueeContentAndLayout() {
+        const showSymbol = this._settings.get_boolean('show-symbol');
+        let cursorX = 0;
+        const windowHeight = this._viewWindow.height || 26;
+
+        for (const item of this._marqueeItems) {
+            if (!item.symbol) {
+                item.box.set_position(12, Math.round((windowHeight - 20) / 2));
+                item.box.opacity = 255;
+                continue;
+            }
+
+            const quote = this._quotes.get(item.symbol) ?? null;
+            item.symbolLabel.visible = showSymbol;
+            item.spacerLabel.visible = showSymbol;
+            item.symbolLabel.text = this._displayLabelForSymbol(item.symbol, quote);
+
+            if (!quote) {
+                item.priceLabel.text = '-';
+                item.changeLabel.text = '';
+                this._setChangeStyle(item.changeLabel, null);
+            } else {
+                item.priceLabel.text = this._formatNumber(quote.price);
+                item.changeLabel.text = this._formatChange(quote);
+                this._setChangeStyle(item.changeLabel, quote);
+            }
+
+            const [, natW] = item.box.get_preferred_width(-1);
+            const [, natH] = item.box.get_preferred_height(-1);
+            item.width = Math.max(60, natW);
+            item.height = Math.max(16, natH);
+            item.baseX = cursorX;
+            const yPos = Math.round((windowHeight - item.height) / 2);
+            item.box.set_position(Math.round(cursorX), yPos);
+            cursorX += item.width;
+        }
+
+        this._loopSpan = Math.max(1, cursorX / (this._marqueeItems.length >= 2 && this._settings.get_strv('symbols').length > 1 ? 2 : 1));
+        this._stepMarqueePositions(0);
+    }
+
+    /**
+     * Compute opacity for an item spanning [xStart, xEnd] inside [0, winW]:
+     * rises smoothly from 0 as it enters the right window wall, stays at 255 inside,
+     * and fades smoothly to 0 as it hits the left window wall.
+     */
+    _computeEdgeFadeOpacity(xStart, xEnd, winW) {
+        const fade = EDGE_FADE_PX;
+
+        // Entering from right edge (xStart approaches winW from above)
+        let rightFactor = 1.0;
+        if (xStart > winW - fade) {
+            rightFactor = (winW - xStart) / fade;
+        }
+
+        // Exiting past left edge (xEnd approaches 0 from above)
+        let leftFactor = 1.0;
+        if (xEnd < fade) {
+            leftFactor = xEnd / fade;
+        }
+
+        const factor = Math.max(0.0, Math.min(1.0, Math.min(leftFactor, rightFactor)));
+        // Smoothstep curve for gentle rising / fading at the window walls
+        const smooth = factor * factor * (3 - 2 * factor);
+        return Math.round(smooth * 255);
+    }
+
+    _stepMarqueePositions(dtSeconds) {
+        if (this._destroyed || this._marqueeItems.length === 0)
+            return;
+
+        const symbols = this._settings.get_strv('symbols');
+        const winW = this._viewWindow.width || VIEW_WINDOW_WIDTH_PX;
+
+        if (symbols.length <= 1) {
+            for (const item of this._marqueeItems) {
+                item.box.set_position(12, Math.round((26 - (item.height || 18)) / 2));
+                item.box.opacity = 255;
+            }
+            return;
+        }
+
+        const span = this._loopSpan || 1;
+        this._marqueeScrollX = (this._marqueeScrollX + MARQUEE_PX_PER_SEC * dtSeconds) % span;
+
+        for (const item of this._marqueeItems) {
+            // Position items relative to right-to-left constant motion
+            let xPos = winW + item.baseX - this._marqueeScrollX;
+            const totalTrackW = item.width * this._marqueeItems.length;
+            while (xPos < -item.width)
+                xPos += totalTrackW;
+            while (xPos > winW + item.width)
+                xPos -= totalTrackW;
+
+            const yPos = Math.round((26 - (item.height || 18)) / 2);
+            item.box.set_position(Math.round(xPos), yPos);
+            item.box.opacity = this._computeEdgeFadeOpacity(xPos, xPos + item.width, winW);
+        }
+    }
+
+    _startContinuousMarquee() {
+        if (this._marqueeTimerId) {
+            GLib.source_remove(this._marqueeTimerId);
+            this._marqueeTimerId = 0;
+        }
+
+        this._lastTickUs = GLib.get_monotonic_time();
+        this._marqueeTimerId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            MARQUEE_TICK_MS,
+            () => {
+                if (this._destroyed)
+                    return GLib.SOURCE_REMOVE;
+
+                const nowUs = GLib.get_monotonic_time();
+                const dt = Math.min(0.1, Math.max(0.001, (nowUs - this._lastTickUs) / 1_000_000));
+                this._lastTickUs = nowUs;
+
+                this._stepMarqueePositions(dt);
+                return GLib.SOURCE_CONTINUE;
+            }
+        );
     }
 
     _buildMenu() {
@@ -642,6 +840,7 @@ class StocksIndicator extends PanelMenu.Button {
         prefsItem.connect('activate', () => this._extension.openPreferences());
         this.menu.addMenuItem(prefsItem);
 
+        this._rebuildMarqueeTrack();
         this._render();
     }
 
@@ -652,6 +851,7 @@ class StocksIndicator extends PanelMenu.Button {
 
         watch('symbols', () => {
             this._generation++;
+            this._marqueeScrollX = 0;
             this._quotes.clear();
             this._buildMenu();
             this._scheduleRefresh(0);
@@ -672,7 +872,9 @@ class StocksIndicator extends PanelMenu.Button {
         try {
             watch('sort-order', () => {
                 this._sortOrder = this._readSortOrder();
+                this._marqueeScrollX = 0;
                 this._syncSortChecks();
+                this._rebuildMarqueeTrack();
                 this._render();
             });
         } catch {
@@ -846,40 +1048,9 @@ class StocksIndicator extends PanelMenu.Button {
 
         const configuredSymbols = this._settings.get_strv('symbols');
         const orderedSymbols = this._sortedSymbols(configuredSymbols);
-        const primarySymbol = orderedSymbols.length > 0 ? orderedSymbols[0] : null;
-        const primary = primarySymbol ? this._quotes.get(primarySymbol) : null;
 
-        this._renderPanel(configuredSymbols, primarySymbol, primary);
+        this._updateMarqueeContentAndLayout();
         this._renderMenu(configuredSymbols, orderedSymbols);
-    }
-
-    _renderPanel(symbols, primarySymbol, primary) {
-        const showSymbol = this._settings.get_boolean('show-symbol');
-
-        this._symbolLabel.visible = showSymbol;
-        this._symbolLabel.text = primarySymbol
-            ? this._displayLabelForSymbol(primarySymbol, primary)
-            : '';
-
-        if (symbols.length === 0) {
-            this._symbolLabel.visible = true;
-            this._symbolLabel.text = 'Stocks';
-            this._priceLabel.text = 'No symbols';
-            this._changeLabel.text = '';
-            this._setChangeStyle(this._changeLabel, null);
-            return;
-        }
-
-        if (!primary) {
-            this._priceLabel.text = '-';
-            this._changeLabel.text = '';
-            this._setChangeStyle(this._changeLabel, null);
-            return;
-        }
-
-        this._priceLabel.text = this._formatNumber(primary.price);
-        this._changeLabel.text = this._formatChange(primary);
-        this._setChangeStyle(this._changeLabel, primary);
     }
 
     _renderMenu(configuredSymbols, orderedSymbols) {
@@ -924,6 +1095,11 @@ class StocksIndicator extends PanelMenu.Button {
             this._timeoutId = 0;
         }
 
+        if (this._marqueeTimerId) {
+            GLib.source_remove(this._marqueeTimerId);
+            this._marqueeTimerId = 0;
+        }
+
         for (const id of this._settingsIds)
             this._settings.disconnect(id);
         this._settingsIds = [];
@@ -932,6 +1108,10 @@ class StocksIndicator extends PanelMenu.Button {
             this._service.destroy();
             this._service = null;
         }
+
+        for (const item of this._marqueeItems)
+            item.box?.destroy();
+        this._marqueeItems = [];
 
         this._quotes.clear();
         this._rows.clear();
