@@ -6,5 +6,5 @@
     "settings-schema": "org.gnome.shell.extensions.stocks-widget",
     "gettext-domain": "stocks-widget",
     "version": 1,
-    "url": "https://github.com/marvin/stocks_widget"
+    "url": "https://github.com/cardador/stocks_widget"
 }
