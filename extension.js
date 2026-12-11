@@ -559,7 +559,13 @@ class StocksIndicator extends PanelMenu.Button {
             clip_to_allocation: true,
             width: VIEW_WINDOW_WIDTH_PX,
             height: 26,
+            x_expand: false,
             y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._viewWindow.set_size(VIEW_WINDOW_WIDTH_PX, 26);
+        this._viewWindow.connect('notify::mapped', () => {
+            if (!this._destroyed && this._viewWindow.mapped)
+                this._updateMarqueeContentAndLayout();
         });
         this.add_child(this._viewWindow);
 
@@ -584,6 +590,11 @@ class StocksIndicator extends PanelMenu.Button {
             style_class: 'stocks-widget-price',
             y_align: Clutter.ActorAlign.CENTER,
         });
+        const priceChangeSpacerLabel = new St.Label({
+            text: ' ',
+            style_class: 'stocks-widget-spacer',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         const changeLabel = new St.Label({
             style_class: 'stocks-widget-change',
             y_align: Clutter.ActorAlign.CENTER,
@@ -597,11 +608,21 @@ class StocksIndicator extends PanelMenu.Button {
         box.add_child(symbolLabel);
         box.add_child(spacerLabel);
         box.add_child(priceLabel);
+        box.add_child(priceChangeSpacerLabel);
         box.add_child(changeLabel);
         box.add_child(sepLabel);
 
         this._viewWindow.add_child(box);
-        return {symbol, box, symbolLabel, spacerLabel, priceLabel, changeLabel, sepLabel};
+        return {
+            symbol,
+            box,
+            symbolLabel,
+            spacerLabel,
+            priceLabel,
+            priceChangeSpacerLabel,
+            changeLabel,
+            sepLabel,
+        };
     }
 
     _rebuildMarqueeTrack() {
@@ -654,24 +675,39 @@ class StocksIndicator extends PanelMenu.Button {
             if (!quote) {
                 item.priceLabel.text = '-';
                 item.changeLabel.text = '';
+                if (item.priceChangeSpacerLabel)
+                    item.priceChangeSpacerLabel.visible = false;
                 this._setChangeStyle(item.changeLabel, null);
             } else {
+                const changeText = this._formatChange(quote);
                 item.priceLabel.text = this._formatNumber(quote.price);
-                item.changeLabel.text = this._formatChange(quote);
+                item.changeLabel.text = changeText;
+                if (item.priceChangeSpacerLabel)
+                    item.priceChangeSpacerLabel.visible = Boolean(changeText);
                 this._setChangeStyle(item.changeLabel, quote);
             }
 
-            const [, natW] = item.box.get_preferred_width(-1);
-            const [, natH] = item.box.get_preferred_height(-1);
-            item.width = Math.max(60, natW);
-            item.height = Math.max(16, natH);
+            if (item.box.get_stage() && this._viewWindow.mapped) {
+                item.box.queue_relayout();
+                const [minW, natW] = item.box.get_preferred_width(-1);
+                const [, natH] = item.box.get_preferred_height(-1);
+                const chipW = Math.max(60, minW, natW);
+                item.width = chipW;
+                item.height = Math.max(16, natH);
+            } else {
+                item.width = item.width || 96;
+                item.height = item.height || 18;
+            }
             item.baseX = cursorX;
             const yPos = Math.round((windowHeight - item.height) / 2);
             item.box.set_position(Math.round(cursorX), yPos);
             cursorX += item.width;
         }
 
-        this._loopSpan = Math.max(1, cursorX / (this._marqueeItems.length >= 2 && this._settings.get_strv('symbols').length > 1 ? 2 : 1));
+        const symbolCount = this._settings.get_strv('symbols').length;
+        const copies = symbolCount > 1 && this._marqueeItems.length >= symbolCount * 2 ? 2 : 1;
+        this._totalTrackWidth = Math.max(1, cursorX);
+        this._loopSpan = Math.max(1, this._totalTrackWidth / copies);
         this._stepMarqueePositions(0);
     }
 
@@ -707,28 +743,31 @@ class StocksIndicator extends PanelMenu.Button {
 
         const symbols = this._settings.get_strv('symbols');
         const winW = this._viewWindow.width || VIEW_WINDOW_WIDTH_PX;
+        const windowHeight = this._viewWindow.height || 26;
 
         if (symbols.length <= 1) {
             for (const item of this._marqueeItems) {
-                item.box.set_position(12, Math.round((26 - (item.height || 18)) / 2));
+                item.box.set_position(12, Math.round((windowHeight - (item.height || 18)) / 2));
                 item.box.opacity = 255;
             }
             return;
         }
 
         const span = this._loopSpan || 1;
+        const totalTrackW = this._totalTrackWidth || span;
         this._marqueeScrollX = (this._marqueeScrollX + MARQUEE_PX_PER_SEC * dtSeconds) % span;
 
         for (const item of this._marqueeItems) {
-            // Position items relative to right-to-left constant motion
-            let xPos = winW + item.baseX - this._marqueeScrollX;
-            const totalTrackW = item.width * this._marqueeItems.length;
-            while (xPos < -item.width)
-                xPos += totalTrackW;
-            while (xPos > winW + item.width)
+            // Wrap relative to the true full track width so every chip keeps its exact pixel spacing
+            let rel = (item.baseX - this._marqueeScrollX) % totalTrackW;
+            if (rel < 0)
+                rel += totalTrackW;
+
+            let xPos = winW + rel;
+            if (xPos > winW + item.width)
                 xPos -= totalTrackW;
 
-            const yPos = Math.round((26 - (item.height || 18)) / 2);
+            const yPos = Math.round((windowHeight - (item.height || 18)) / 2);
             item.box.set_position(Math.round(xPos), yPos);
             item.box.opacity = this._computeEdgeFadeOpacity(xPos, xPos + item.width, winW);
         }
